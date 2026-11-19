@@ -155,7 +155,7 @@ curl -X POST http://localhost:8000/connections \
 Depois disso `/connections/{id}/assets` devolve os 2 ativos do catálogo e
 `/connections/{id}/candles` e `/ws/connections/{id}` funcionam igual aos demais
 brokers (`?asset=WIN&timeframe=1&count=100`). Conexões `mt5` nunca assumem o
-feed padrão de market data quando há IQ Option/Polarium ativa — na UI, escolha
+feed padrão de market data quando há IQ Option/Polarium/Bullex ativa — na UI, escolha
 a fonte no seletor **"Fonte de dados"** da página /mercado (envia
 `connectionId` explícito; o gateway valida o escopo do usuário). Documentação
 completa: `../MT5-API/docs/INTEGRACAO-B3.md`.
@@ -219,7 +219,10 @@ broker-gateway/
 │   │   └── registry/      # Registro de adapters
 │   │
 │   ├── adapters/
-│   │   └── iqoption/      # Adapter IQ Option
+│   │   ├── iqoption/      # Adapter IQ Option
+│   │   ├── polarium/      # White-label Quadcode (Polarium)
+│   │   ├── bullex/        # White-label Quadcode (Bullex)
+│   │   └── mt5/           # B3 via ponte MetaTrader 5 (somente dados)
 │   │
 │   ├── services/          # Serviços
 │   ├── transport/         # Transporte (HTTP, WS)
@@ -247,6 +250,26 @@ O adapter IQ Option utiliza a biblioteca `iqoptionapi` para conexão com a plata
 **Limitações:**
 - Streaming de candles em tempo real (em desenvolvimento)
 - Cancelamento de ordens (não suportado pelo broker)
+
+### Corretoras white-label Quadcode (Polarium, Bullex)
+
+São a MESMA plataforma da IQ Option (canais `authenticate`/`buy`/`buy-options`
+idênticos) — mudam apenas os endpoints. Cada corretora tem um perfil em
+`src/adapters/iqoption/quadcode_compat.py` (`PROFILES`) e um adapter mínimo
+que só define `BROKER_NAME` e `default_broker_profile`:
+
+| Corretora | WS | Auth | Origem |
+|---|---|---|---|
+| `polarium` | `ws.trade.polariumbroker.com` | `auth.trade.polariumbroker.com` | `trade.polariumbroker.com` |
+| `bullex` | `ws.trade.bull-ex.com` | `auth.trade.bull-ex.com` | `trade.bull-ex.com` |
+
+Hosts descobertos via `GET https://api.trade.<dominio>/v1/endpoints`
+(config runtime do white-label) e sobrescrevíveis por env
+(`{PERFIL}_WS_HOST`, `{PERFIL}_AUTH_BASE`, `{PERFIL}_ORIGIN` — ver `.env.example`).
+
+Criar conexão: `POST /connections` com `broker: "bullex"` (ou `"polarium"`) +
+`ssid` **ou** `email`/`password`. Smoke test: `python scripts/test_bullex_connection.py`
+(usa `BULLEX_SSID` ou `BULLEX_EMAIL`+`BULLEX_PASSWORD`).
 
 ## Desenvolvimento
 

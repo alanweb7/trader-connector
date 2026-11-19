@@ -21,11 +21,15 @@ Perfis:
     polarium -> wss://ws.trade.polariumbroker.com/echo/websocket
                 https://auth.trade.polariumbroker.com/api/v{1.0,2}/...
                 (descobertos via GET https://api.trade.polariumbroker.com/v1/endpoints)
+    bullex   -> wss://ws.trade.bull-ex.com/echo/websocket
+                https://auth.trade.bull-ex.com/api/v{1.0,2}/...
+                (descobertos via GET https://api.trade.bull-ex.com/v1/endpoints)
 
 Seleção de perfil:
     - por instância: create_iq_option(broker_profile="polarium")
     - global via env: BROKER_PROFILE=polarium
     - overrides por env: POLARIUM_WS_HOST, POLARIUM_AUTH_BASE, POLARIUM_ORIGIN
+      (idem BULLEX_WS_HOST, BULLEX_AUTH_BASE, BULLEX_ORIGIN)
 
 Uso direto (mesmo fluxo do prompt):
     from src.adapters.iqoption.quadcode_compat import create_iq_option
@@ -77,6 +81,18 @@ PROFILES: Dict[str, QuadcodeProfile] = {
         ws_host="ws.trade.polariumbroker.com",
         auth_base="https://auth.trade.polariumbroker.com",
         origin="https://trade.polariumbroker.com",
+    ),
+    "bullex": QuadcodeProfile(
+        # Bullex (white-label Quadcode) — mesmos canais da IQ Option.
+        # Hosts descobertos via https://api.trade.bull-ex.com/v1/endpoints:
+        #   trading_cluster_websocket = ws.trade.bull-ex.com
+        #   auth_api = auth.trade.bull-ex.com (serve /api/v2/login clássico)
+        #   web_endpoint (Origin) = trade.bull-ex.com
+        # Overrides: BULLEX_WS_HOST, BULLEX_AUTH_BASE, BULLEX_ORIGIN (.env).
+        name="bullex",
+        ws_host="ws.trade.bull-ex.com",
+        auth_base="https://auth.trade.bull-ex.com",
+        origin="https://trade.bull-ex.com",
     ),
 }
 
@@ -537,7 +553,7 @@ def create_iq_option(
         email/password: credenciais HTTP (ignoradas se o SSID for válido).
         ssid: session id pré-extraído — autentica sem senha via
             {"name": "authenticate", "msg": {"ssid": ..., "protocol": 3}}.
-        broker_profile: "iqoption" | "polarium" (default: env BROKER_PROFILE).
+        broker_profile: "iqoption" | "polarium" | "bullex" (default: env BROKER_PROFILE).
         host: override do ws_host (usar junto com o perfil do broker).
     """
     apply_patches()

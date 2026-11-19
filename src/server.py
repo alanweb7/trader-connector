@@ -59,6 +59,7 @@ from .core.events.event_manager import event_manager
 from .core.errors import BrokerError
 from .adapters.iqoption import IQOptionAdapter
 from .adapters.polarium import PolariumAdapter
+from .adapters.bullex import BullexAdapter
 from .adapters.mt5 import MT5BridgeAdapter
 from .transport.websocket.candle_stream import CandleStreamSession
 from .infrastructure.database.connection_repository import connection_repository
@@ -493,6 +494,7 @@ async def lifespan(app: FastAPI):
     # Registrar adapters IQ Option e white-labels Quadcode
     broker_registry.register("iqoption", IQOptionAdapter())
     broker_registry.register("polarium", PolariumAdapter())
+    broker_registry.register("bullex", BullexAdapter())
     # B3 via API local MetaTrader 5 (ponte HTTP/WS — somente dados)
     broker_registry.register("mt5", MT5BridgeAdapter())
     
