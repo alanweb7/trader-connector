@@ -4,6 +4,7 @@ Utiliza a biblioteca iqoptionapi para conexão com a plataforma
 """
 import asyncio
 import os
+import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
@@ -56,6 +57,9 @@ class IQOptionAdapter(BrokerAdapter):
         self._broker_profile: Optional[str] = None
         self._cached_balance = 0.0
         self._cached_profile = {}
+        # Controle de falhas de login por e-mail (evita bloqueio de IP em cascata).
+        self._failed_attempts: Dict[str, List[float]] = {}
+        self._block_until: Dict[str, float] = {}
         # Cache de get_all_init_v2 (turbo/binary actives) — evita bloquear
         # ordens/assets no while-loop da lib (pode não responder na sessão longa).
         self._init_v2_cache: Optional[Dict[str, Any]] = None
@@ -147,6 +151,29 @@ class IQOptionAdapter(BrokerAdapter):
         except Exception:
             return None
 
+    def _record_login_failure(self, email: Optional[str]) -> None:
+        """Registra falha de login e ativa cooldown de 1h após 5 falhas."""
+        if not email:
+            return
+        now = time.time()
+        attempts = self._failed_attempts.setdefault(email, [])
+        # Limpa falhas com mais de 1h
+        attempts[:] = [t for t in attempts if now - t < 3600]
+        attempts.append(now)
+        if len(attempts) >= 5:
+            self._block_until[email] = now + 3600
+            print(
+                f"[IQOption] cooldown ativado para {email} por 1h (5 falhas).",
+                flush=True,
+            )
+
+    def _clear_login_failures(self, email: Optional[str]) -> None:
+        """Limpa falhas de login após conexão bem-sucedida."""
+        if not email:
+            return
+        self._failed_attempts.pop(email, None)
+        self._block_until.pop(email, None)
+
     async def connect(self, config: Dict[str, Any]) -> Dict[str, Any]:
         """
         Conecta ao IQ Option.
@@ -164,6 +191,19 @@ class IQOptionAdapter(BrokerAdapter):
 
                 self._email = config.get("email")
                 self._password = config.get("password")
+
+                # Verifica cooldown de bloqueio por e-mail (evita tentativas em cascata
+                # que bloqueariam o IP da VPS por 1h na corretora).
+                now = time.time()
+                email = config.get("email") or self._email
+                if email and email in self._block_until and self._block_until[email] > now:
+                    wait = int(self._block_until[email] - now)
+                    raise BrokerError(
+                        f"Conta ou IP bloqueado por muitas tentativas de login falhas. "
+                        f"Aguarde {wait}s antes de tentar novamente.",
+                        code=ErrorCodes.INVALID_CREDENTIALS,
+                        broker=self.BROKER_NAME,
+                    )
                 # White-label Quadcode (ex: Polarium): SSID pré-extraído,
                 # host e perfil do broker (ver quadcode_compat)
                 self._ssid = config.get("ssid")
@@ -218,6 +258,8 @@ class IQOptionAdapter(BrokerAdapter):
                     self._authenticated = False
                     reason = self._format_login_reason(connect_reason)
                     print(f"[IQOption] login negado: {reason}", flush=True)
+                    # Registra falha para cooldown por e-mail.
+                    self._record_login_failure(email)
                     raise BrokerError(
                         reason,
                         code=ErrorCodes.INVALID_CREDENTIALS,
@@ -280,6 +322,8 @@ class IQOptionAdapter(BrokerAdapter):
                     )
 
                 self._account_type = AccountType(account_type)
+                # Limpa falhas de login após conexão bem-sucedida
+                self._clear_login_failures(self._email)
 
                 # Aquece cache de ativos logo após o login — sessões longas
                 # podem não responder a get-initialization-data de novo.
