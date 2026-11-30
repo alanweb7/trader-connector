@@ -583,10 +583,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Configurar CORS
+# Configurar CORS — origens explícitas para permitir credenciais (JWT Authorization header)
+# permite acesso do frontend em localhost e do domínio de produção
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:3000",
+        "https://localhost:3000",
+        "http://localhost:5173",
+        "https://localhost:5173",
+        "https://sucessotrader.organix.ia.br",
+        "https://connector.ticketpay.app.br",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
