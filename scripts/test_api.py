@@ -12,6 +12,11 @@ load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 BASE_URL = "http://localhost:8000"
 
+# Service key do gateway (env CONNECTOR_API_KEY): sem ela, os endpoints de
+# dados respondem 401 quando CONNECTOR_AUTH=required (default).
+API_KEY = os.environ.get("CONNECTOR_API_KEY", "").strip()
+HEADERS = {"X-Connector-Key": API_KEY} if API_KEY else {}
+
 
 def print_json(data, title=""):
     if title:
@@ -34,7 +39,7 @@ def test_create_connection():
         "email": os.environ["IQOPTION_EMAIL"],
         "password": os.environ["IQOPTION_PASSWORD"],
         "account_type": "practice"
-    }, timeout=60)
+    }, headers=HEADERS, timeout=60)
     print_json(r.json(), "CONNECTION CREATED")
     if r.status_code == 200:
         return r.json()["id"]
@@ -45,13 +50,13 @@ def test_create_connection():
 
 def test_balance(connection_id):
     print("\n[3] Obtendo saldo...")
-    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/balance", timeout=30)
+    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/balance", headers=HEADERS, timeout=30)
     print_json(r.json(), "BALANCE")
 
 
 def test_assets(connection_id):
     print("\n[4] Listando ativos...")
-    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/assets", timeout=120)
+    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/assets", headers=HEADERS, timeout=120)
     data = r.json()
     print_json(data, "ASSETS")
     if "assets" in data:
@@ -64,6 +69,7 @@ def test_candles(connection_id, asset="EURUSD", timeframe=1, count=20):
     r = httpx.get(
         f"{BASE_URL}/connections/{connection_id}/candles",
         params={"asset": asset, "timeframe": timeframe, "count": count},
+        headers=HEADERS,
         timeout=120
     )
     data = r.json()
@@ -78,19 +84,19 @@ def test_candles(connection_id, asset="EURUSD", timeframe=1, count=20):
 
 def test_account(connection_id):
     print("\n[6] Informacoes da conta...")
-    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/account", timeout=30)
+    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/account", headers=HEADERS, timeout=30)
     print_json(r.json(), "ACCOUNT")
 
 
 def test_status(connection_id):
     print("\n[7] Status da conexao...")
-    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/status", timeout=30)
+    r = httpx.get(f"{BASE_URL}/connections/{connection_id}/status", headers=HEADERS, timeout=30)
     print_json(r.json(), "STATUS")
 
 
 def test_events():
     print("\n[8] Historico de eventos...")
-    r = httpx.get(f"{BASE_URL}/events?limit=10", timeout=30)
+    r = httpx.get(f"{BASE_URL}/events?limit=10", headers=HEADERS, timeout=30)
     print_json(r.json(), "EVENTS")
 
 

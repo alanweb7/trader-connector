@@ -5,6 +5,7 @@ import asyncio
 import functools
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -49,10 +50,11 @@ if not isinstance(sys.stdout, _SafeStream):
     sys.stderr = _SafeStream(sys.stderr)
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from .core import auth as gateway_auth
 from .core.models import Connection, ConnectionStatus, BrokerConfig, Account, Balance
 from .core.registry.broker_registry import broker_registry
 from .core.events.event_manager import event_manager
@@ -591,6 +593,127 @@ app.add_middleware(
 )
 
 
+# ---------------------------------------------------------------------------
+# Escopo multi-tenant (isolamento de dados por usuário)
+# ---------------------------------------------------------------------------
+# Toda rota de dados depende de `current_user` (identidade do JWT) e, quando
+# há connection_id, de `connection_user` (checa o dono). Sem token → 401;
+# token de outro dono → 404 (não 403, para não confirmar a existência do UUID).
+# Cache curto (30s) evita uma query por request sem travar revogações.
+_SCOPE_TTL = 30.0
+_scope_cache: dict = {}  # connection_id -> (expires_at, existe, owner)
+_admin_cache: dict = {}  # user_id -> (expires_at, is_admin)
+
+
+async def current_user(request: Request) -> str:
+    """Identidade do chamador. Vazio só com CONNECTOR_AUTH=off.
+
+    Dois caminhos (na ordem):
+      1. `X-Connector-Key` = env CONNECTOR_API_KEY → processos server-side
+         (api-server, warmer, scripts) com escopo total;
+      2. JWT do Supabase (`Authorization: Bearer …`) → usuário final, com
+         escopo restrito ao próprio dono em `require_connection_access`.
+    """
+    if not gateway_auth.auth_enabled():
+        return ""
+    if gateway_auth.service_key_ok(
+        gateway_auth.extract_service_key(request.headers)
+    ):
+        return gateway_auth.SERVICE_USER
+    token = gateway_auth.extract_token(
+        request.headers.get("authorization"),
+        request.query_params.get("token"),
+    )
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Authorization: Bearer <supabase access_token> ausente",
+        )
+    return await gateway_auth.verify_token(token)
+
+
+async def _is_admin(sub: str) -> bool:
+    """profiles.role em (admin, super_admin) — cache 30s; falha = não-admin."""
+    if not sub:
+        return False
+    if sub == gateway_auth.SERVICE_USER:
+        return True  # service key: processo server-side com escopo total
+    now = time.monotonic()
+    hit = _admin_cache.get(sub)
+    if hit and hit[0] > now:
+        return hit[1]
+
+    def _query():
+        from .infrastructure.database.client import get_supabase
+
+        return (
+            get_supabase()
+            .table("profiles")
+            .select("role")
+            .eq("id", sub)
+            .limit(1)
+            .execute()
+        )
+
+    admin = False
+    try:
+        result = await db_call(_query)
+        rows = getattr(result, "data", None) or []
+        admin = bool(rows) and rows[0].get("role") in ("admin", "super_admin")
+    except Exception:
+        admin = False  # fail-closed: sem perfil, sem poder de admin
+    _admin_cache[sub] = (now + _SCOPE_TTL, admin)
+    return admin
+
+
+async def _connection_scope(connection_id: str) -> tuple:
+    """(existe?, user_id dono) — banco primeiro, registry como fallback."""
+    now = time.monotonic()
+    hit = _scope_cache.get(connection_id)
+    if hit and hit[0] > now:
+        return hit[1], hit[2]
+
+    exists, owner = False, None
+    try:
+        db_conn = await db_call(connection_repository.get_by_id, connection_id)
+        if db_conn is not None:
+            exists, owner = True, db_conn.get("user_id")
+    except Exception:
+        pass
+    if not exists:
+        mem = broker_registry.get_connection(connection_id)
+        if mem is not None:
+            exists, owner = True, mem.user_id
+    _scope_cache[connection_id] = (now + _SCOPE_TTL, exists, owner)
+    return exists, owner
+
+
+async def require_connection_access(connection_id: str, sub: str) -> None:
+    """404 se a conexão não existe ou não pertence a `sub` (ou não é admin)."""
+    if not gateway_auth.auth_enabled():
+        return
+    if sub == gateway_auth.SERVICE_USER:
+        return  # service key (X-Connector-Key): escopo total, sem consulta
+    exists, owner = await _connection_scope(connection_id)
+    if not exists:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    if owner is None:
+        # Global/legada (user_id null): visível só para admin — mesmo
+        # critério do app (isAdmin() decide o acesso às contas de sistema).
+        if await _is_admin(sub):
+            return
+        raise HTTPException(status_code=404, detail="Connection not found")
+    if owner != sub and not await _is_admin(sub):
+        # 404 (e não 403): não confirmamos a existência de UUID alheio.
+        raise HTTPException(status_code=404, detail="Connection not found")
+
+
+async def connection_user(connection_id: str, user: str = Depends(current_user)) -> str:
+    """Dependência das rotas `/connections/{id}…` — exige dono ou admin."""
+    await require_connection_access(connection_id, user)
+    return user
+
+
 # Rotas de health check
 @app.get("/health")
 async def health_check():
@@ -632,25 +755,58 @@ async def list_brokers():
 
 # Rotas de conexões
 @app.get("/connections")
-async def list_connections(user_id: Optional[str] = None):
-    """Lista conexões (escopo multi-tenant via ?user_id=)"""
+async def list_connections(
+    user_id: Optional[str] = None,
+    user: str = Depends(current_user),
+):
+    """Lista conexões do PRÓPRIO usuário (escopo multi-tenant via JWT).
+
+    Sem token → 401. Com `?user_id=` diferente do token → 403 (exceto admin).
+    Sem `?user_id=` → sempre o dono do token (+ globais, se admin).
+    """
+    include_global = False
+    if gateway_auth.auth_enabled():
+        if user_id and user_id != user and not await _is_admin(user):
+            raise HTTPException(
+                status_code=403, detail="user_id diferente do token autenticado"
+            )
+        if not user_id:
+            user_id = user
+        # Admin também vê as globais (user_id null) — critério do app.
+        include_global = await _is_admin(user)
+
     # Get from database (includes persisted connections)
     try:
         db_connections = await db_call(
-            connection_repository.list_all, user_id=user_id or None
+            connection_repository.list_all,
+            user_id=user_id or None,
+            include_global=include_global,
         )
         return {"connections": db_connections}
     except Exception:
-        # Fallback to in-memory registry
+        # Fallback to in-memory registry (mesmo escopo do dono)
         connections = broker_registry.list_connections()
+        if gateway_auth.auth_enabled():
+            connections = [
+                c
+                for c in connections
+                if c.user_id == user or (c.user_id is None and include_global)
+            ]
         return {
             "connections": [c.model_dump() for c in connections],
         }
 
 
 @app.post("/connections", response_model=ConnectionResponse)
-async def create_connection(config: ConnectRequest):
+async def create_connection(config: ConnectRequest, user: str = Depends(current_user)):
     """Cria uma nova conexão e conecta ao broker"""
+    # Escopo: a conexão nasce com o dono do TOKEN (nunca com user_id alheio).
+    if gateway_auth.auth_enabled():
+        if config.user_id and config.user_id != user and not await _is_admin(user):
+            raise HTTPException(
+                status_code=403, detail="user_id diferente do token autenticado"
+            )
+        config.user_id = user
     # Validação antes do try (status codes preservados)
     # Brokers somente dados (mt5) não têm credenciais próprias.
     if (
@@ -762,8 +918,8 @@ async def create_connection(config: ConnectRequest):
 
 
 @app.get("/connections/{connection_id}")
-async def get_connection(connection_id: str):
-    """Obtém detalhes de uma conexão"""
+async def get_connection(connection_id: str, user: str = Depends(connection_user)):
+    """Obtém detalhes de uma conexão (dono ou admin)"""
     # Try database first
     db_conn = await db_call(connection_repository.get_by_id, connection_id)
     if db_conn:
@@ -778,8 +934,10 @@ async def get_connection(connection_id: str):
 
 
 @app.put("/connections/{connection_id}")
-async def update_connection(connection_id: str, config: UpdateConnectionRequest):
-    """Atualiza uma conexão existente"""
+async def update_connection(
+    connection_id: str, config: UpdateConnectionRequest, user: str = Depends(connection_user)
+):
+    """Atualiza uma conexão existente (dono ou admin)"""
     # Check if connection exists
     db_conn = connection_repository.get_by_id(connection_id)
     if not db_conn:
@@ -830,8 +988,8 @@ async def update_connection(connection_id: str, config: UpdateConnectionRequest)
 
 
 @app.delete("/connections/{connection_id}")
-async def delete_connection(connection_id: str):
-    """Remove uma conexão"""
+async def delete_connection(connection_id: str, user: str = Depends(connection_user)):
+    """Remove uma conexão (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
 
     # Disconnect if active
@@ -874,8 +1032,8 @@ async def delete_connection(connection_id: str):
 
 
 @app.post("/connections/{connection_id}/connect")
-async def connect_connection(connection_id: str):
-    """Conecta uma conexão existente usando credenciais salvas"""
+async def connect_connection(connection_id: str, user: str = Depends(connection_user)):
+    """Conecta uma conexão existente usando credenciais salvas (dono ou admin)"""
     # Check in-memory registry first
     connection = broker_registry.get_connection(connection_id)
     
@@ -944,8 +1102,8 @@ async def connect_connection(connection_id: str):
 
 
 @app.post("/connections/{connection_id}/disconnect")
-async def disconnect_connection(connection_id: str):
-    """Desconecta uma conexão"""
+async def disconnect_connection(connection_id: str, user: str = Depends(connection_user)):
+    """Desconecta uma conexão (dono ou admin)"""
     # Check if connection exists in database
     db_conn = connection_repository.get_by_id(connection_id)
     if not db_conn:
@@ -977,8 +1135,8 @@ async def disconnect_connection(connection_id: str):
 
 
 @app.get("/connections/{connection_id}/debug")
-async def debug_connection(connection_id: str):
-    """Debug connection state"""
+async def debug_connection(connection_id: str, user: str = Depends(connection_user)):
+    """Debug connection state (dono ou admin)"""
     adapter = broker_registry.get_adapter_for_connection(connection_id)
     if not adapter:
         return {"error": "no adapter"}
@@ -1002,8 +1160,8 @@ async def debug_connection(connection_id: str):
 
 
 @app.get("/connections/{connection_id}/status")
-async def get_connection_status(connection_id: str):
-    """Obtém status de uma conexão"""
+async def get_connection_status(connection_id: str, user: str = Depends(connection_user)):
+    """Obtém status de uma conexão (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1021,8 +1179,8 @@ async def get_connection_status(connection_id: str):
 
 
 @app.get("/connections/{connection_id}/account")
-async def get_account(connection_id: str):
-    """Obtém informações da conta"""
+async def get_account(connection_id: str, user: str = Depends(connection_user)):
+    """Obtém informações da conta (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1076,8 +1234,8 @@ async def get_account(connection_id: str):
 
 
 @app.get("/connections/{connection_id}/balance")
-async def get_balance(connection_id: str):
-    """Obtém saldo da conta"""
+async def get_balance(connection_id: str, user: str = Depends(connection_user)):
+    """Obtém saldo da conta (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1126,8 +1284,8 @@ async def get_balance(connection_id: str):
 
 
 @app.get("/connections/{connection_id}/assets")
-async def get_assets(connection_id: str):
-    """Lista ativos disponíveis"""
+async def get_assets(connection_id: str, user: str = Depends(connection_user)):
+    """Lista ativos disponíveis (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1144,8 +1302,8 @@ async def get_assets(connection_id: str):
 
 
 @app.get("/connections/{connection_id}/assets/{symbol}")
-async def get_asset(connection_id: str, symbol: str):
-    """Obtém informações de um ativo"""
+async def get_asset(connection_id: str, symbol: str, user: str = Depends(connection_user)):
+    """Obtém informações de um ativo (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1168,8 +1326,9 @@ async def get_candles(
     timeframe: int = 1,
     count: int = 100,
     end_time: Optional[int] = None,
+    user: str = Depends(connection_user),
 ):
-    """Obtém candles históricos
+    """Obtém candles históricos (dono ou admin)
 
     end_time (opcional): timestamp final em epoch segundos — usado pelo
     backtest para paginação (candles mais antigos que a página anterior).
@@ -1199,7 +1358,35 @@ async def ws_connection_candles(websocket: WebSocket, connection_id: str):
     Fallback automático para polling REST (get_candles) quando o stream
     não entrega dados. Protocolo completo: ver
     src/transport/websocket/candle_stream.py
+
+    Autenticação: o browser não permite headers custom em `new WebSocket()`,
+    então o JWT vem na query string (`?token=…`) — mesma identidade REST.
     """
+    # Valida o token ANTES de aceitar a sessão (recusa no handshake).
+    # JWT via `?token=` ou service key via `?key=` (scripts server-side).
+    sub = None
+    auth_on = gateway_auth.auth_enabled()
+    if auth_on:
+        if gateway_auth.service_key_ok(websocket.query_params.get("key")):
+            sub = gateway_auth.SERVICE_USER
+        else:
+            token = gateway_auth.extract_token(
+                websocket.headers.get("authorization"),
+                websocket.query_params.get("token"),
+            )
+            try:
+                sub = await gateway_auth.verify_token(token) if token else None
+            except HTTPException:
+                sub = None
+        if not sub:
+            await websocket.close(code=4401)
+            return
+        try:
+            await require_connection_access(connection_id, sub)
+        except HTTPException:
+            await websocket.close(code=4404)
+            return
+
     connection = broker_registry.get_connection(connection_id)
     adapter = broker_registry.get_adapter_for_connection(connection_id)
     await websocket.accept()
@@ -1222,8 +1409,8 @@ async def ws_connection_candles(websocket: WebSocket, connection_id: str):
 
 
 @app.post("/connections/{connection_id}/orders")
-async def place_order(connection_id: str, order: dict):
-    """Envia uma ordem"""
+async def place_order(connection_id: str, order: dict, user: str = Depends(connection_user)):
+    """Envia uma ordem (dono ou admin)"""
     from .core.models import OrderRequest, OrderDirection, AccountType
     
     connection = broker_registry.get_connection(connection_id)
@@ -1296,8 +1483,8 @@ async def place_order(connection_id: str, order: dict):
 
 
 @app.get("/connections/{connection_id}/orders/{order_id}")
-async def get_order(connection_id: str, order_id: str):
-    """Obtém status de uma ordem"""
+async def get_order(connection_id: str, order_id: str, user: str = Depends(connection_user)):
+    """Obtém status de uma ordem (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1314,8 +1501,8 @@ async def get_order(connection_id: str, order_id: str):
 
 
 @app.get("/connections/{connection_id}/orders/{order_id}/result")
-async def get_order_result(connection_id: str, order_id: str):
-    """Obtém resultado de uma ordem"""
+async def get_order_result(connection_id: str, order_id: str, user: str = Depends(connection_user)):
+    """Obtém resultado de uma ordem (dono ou admin)"""
     connection = broker_registry.get_connection(connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1354,13 +1541,17 @@ class ScheduledOrderCreate(BaseModel):
 
 
 @app.post("/scheduled-orders")
-async def create_scheduled_order(body: ScheduledOrderCreate):
+async def create_scheduled_order(
+    body: ScheduledOrderCreate, user: str = Depends(current_user)
+):
     """Cria uma ordem agendada (worker dispara em scheduled_for)."""
     if not SCHEDULED_ORDERS_ENABLED:
         raise HTTPException(
             status_code=503,
             detail="Agendamento de ordens temporariamente desativado",
         )
+    # Escopo: só dono (ou admin) da conexão pode agendar ordem nela.
+    await require_connection_access(body.connection_id, user)
     connection = broker_registry.get_connection(body.connection_id)
     if not connection:
         raise HTTPException(status_code=404, detail="Connection not found")
@@ -1415,28 +1606,47 @@ async def list_scheduled_orders(
     connection_id: Optional[str] = None,
     status: Optional[str] = None,
     limit: int = 50,
+    user: str = Depends(current_user),
 ):
-    """Lista ordens agendadas (opcionalmente por conexão/status)."""
+    """Lista ordens agendadas do PRÓPRIO usuário (escopo multi-tenant)."""
+    if gateway_auth.auth_enabled() and connection_id:
+        await require_connection_access(connection_id, user)
+
     rows = scheduled_order_repository.list(
         connection_id=connection_id,
         statuses=[status] if status else None,
         limit=min(limit, 200),
     )
+
+    # Sem filtro de conexão: mantém apenas ordens de conexões do dono.
+    if gateway_auth.auth_enabled() and not connection_id:
+        admin = await _is_admin(user)
+        allowed = set()
+        for cid in {r.get("connection_id") for r in rows if r.get("connection_id")}:
+            exists, owner = await _connection_scope(cid)
+            if not exists:
+                continue
+            if owner == user or (owner is None and admin):
+                allowed.add(cid)
+        rows = [r for r in rows if r.get("connection_id") in allowed]
+
     return {"scheduled_orders": rows}
 
 
 @app.delete("/scheduled-orders/{order_id}")
-async def cancel_scheduled_order(order_id: str):
-    """Cancela uma ordem agendada (apenas se ainda pending)."""
+async def cancel_scheduled_order(order_id: str, user: str = Depends(current_user)):
+    """Cancela uma ordem agendada (apenas se ainda pending) — dono ou admin."""
+    row = scheduled_order_repository.get_by_id(order_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Agendamento não encontrado")
+    await require_connection_access(row.get("connection_id", ""), user)
+
     if scheduled_order_repository.cancel(order_id):
         connection_repository.log_event(
             "order.scheduled_cancelled",
             event_data={"scheduled_order_id": order_id},
         )
         return {"cancelled": True}
-    row = scheduled_order_repository.get_by_id(order_id)
-    if not row:
-        raise HTTPException(status_code=404, detail="Agendamento não encontrado")
     raise HTTPException(
         status_code=409,
         detail=f"Não cancelável: status atual '{row.get('status')}'",
@@ -1444,10 +1654,27 @@ async def cancel_scheduled_order(order_id: str):
 
 
 @app.get("/events")
-async def get_events(limit: int = 100):
-    """Obtém histórico de eventos"""
+async def get_events(limit: int = 100, user: str = Depends(current_user)):
+    """Histórico de eventos do PRÓPRIO usuário (escopo multi-tenant)."""
     events = event_manager.get_history(limit)
-    return {"events": events}
+    if not gateway_auth.auth_enabled():
+        return {"events": events}
+
+    admin = await _is_admin(user)
+    scoped = []
+    for ev in events:
+        cid = (ev.get("data") or {}).get("connection_id")
+        if not cid:
+            # Evento sem conexão associada: só admin.
+            if admin:
+                scoped.append(ev)
+            continue
+        exists, owner = await _connection_scope(cid)
+        if not exists:
+            continue
+        if owner == user or (owner is None and admin):
+            scoped.append(ev)
+    return {"events": scoped}
 
 
 # Ponto de entrada

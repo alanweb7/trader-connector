@@ -27,10 +27,15 @@ load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 BASE_URL = os.environ.get("BROKER_BASE_URL", "http://localhost:8000")
 
+# Service key do gateway (env CONNECTOR_API_KEY) — obrigatória com
+# CONNECTOR_AUTH=required; ausente, o servidor recusa com 4401/401.
+API_KEY = os.environ.get("CONNECTOR_API_KEY", "").strip()
+HEADERS = {"X-Connector-Key": API_KEY} if API_KEY else {}
+
 
 def resolve_connection_id() -> str:
     """Pega a primeira connection connected/ready via GET /connections."""
-    r = httpx.get(f"{BASE_URL}/connections", timeout=10)
+    r = httpx.get(f"{BASE_URL}/connections", headers=HEADERS, timeout=10)
     r.raise_for_status()
     conns = r.json().get("connections", [])
     for conn in conns:
@@ -46,7 +51,9 @@ async def run(args: argparse.Namespace) -> int:
     ws_base = BASE_URL.replace("http://", "ws://", 1).replace(
         "https://", "wss://", 1
     )
-    url = f"{ws_base}/ws/connections/{connection_id}"
+    # Auth do WS: service key via ?key= (o browser usa ?token= com o JWT).
+    key_qs = f"?key={API_KEY}" if API_KEY else ""
+    url = f"{ws_base}/ws/connections/{connection_id}{key_qs}"
     print(f"Conectando: {url}")
 
     got: list = []

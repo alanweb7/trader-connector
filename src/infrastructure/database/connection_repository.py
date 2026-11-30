@@ -3,6 +3,7 @@ Repository for broker_connections table
 Handles CRUD operations with encrypted credentials
 """
 import os
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -218,12 +219,18 @@ class ConnectionRepository:
         
         return record
 
-    def list_all(self, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_all(
+        self,
+        user_id: Optional[str] = None,
+        include_global: bool = False,
+    ) -> List[Dict[str, Any]]:
         """
         List all connections (safe fields + plain email for edit UI)
 
         Args:
             user_id: Optional user ID filter
+            include_global: além das conexões do `user_id`, incluir também
+                as globais/legadas (`user_id` null) — visão de admin.
 
         Returns:
             List of connection records (no password)
@@ -231,7 +238,12 @@ class ConnectionRepository:
         db = get_supabase()
         query = db.table("broker_connections_safe").select("*")
 
-        if user_id:
+        if user_id and include_global:
+            # Escopo do dono + globais. O UUID vem do JWT já validado; ainda
+            # assim é sanitizado antes de entrar no filtro `or_`.
+            safe_id = re.sub(r"[^0-9a-fA-F-]", "", user_id)
+            query = query.or_(f"user_id.eq.{safe_id},user_id.is.null")
+        elif user_id:
             query = query.eq("user_id", user_id)
 
         result = query.order("created_at", desc=True).execute()
