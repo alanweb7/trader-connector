@@ -585,16 +585,33 @@ app = FastAPI(
 
 # Configurar CORS — origens explícitas para permitir credenciais (JWT Authorization header)
 # permite acesso do frontend em localhost e do domínio de produção
+#
+# `CORS_ORIGINS` (env, origens separadas por vírgula) adiciona origens extras
+# sem mexer no código — necessário quando o dev server sobe em outra porta
+# (ex.: 3100, quando o Hyper-V reserva a faixa 2953-3052 e a 3000 fica em
+# EACCES). Sem a origem na lista, o browser bloqueia o `fetch` e o botão
+# "Testar Conexão" em /configuracoes falha mesmo com o broker no ar.
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "https://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:3100",
+    "http://127.0.0.1:3100",
+    "http://localhost:5173",
+    "https://localhost:5173",
+    "https://sucessotrader.organix.ia.br",
+    "https://connector.ticketpay.app.br",
+]
+_CORS_EXTRA = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+CORS_ORIGINS = list(dict.fromkeys(_DEFAULT_CORS_ORIGINS + _CORS_EXTRA))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "https://localhost:3000",
-        "http://localhost:5173",
-        "https://localhost:5173",
-        "https://sucessotrader.organix.ia.br",
-        "https://connector.ticketpay.app.br",
-    ],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
