@@ -19,7 +19,12 @@ dependencies = [
     "uuid6>=2023.0.0",
     "supabase>=2.0.0",
     "iqoptionapi @ git+https://github.com/victalejo/iqoptionapi.git",
-    "pocketoptionapi @ git+https://github.com/chema-creator/PocketOptionApi.git"
+    # pocketoptionapi é instalado com --no-deps no Dockerfile (setup.py dele
+    # fixa websocket-client==0.56, conflitando com iqoptionapi >=1.5).
+    # Estas são as dependências reais da lib:
+    "pandas>=2.1.4",
+    "tzlocal>=5.2",
+    "backoff>=2.2.1"
 ]
 
 [project.optional-dependencies]

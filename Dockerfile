@@ -15,6 +15,12 @@ COPY src/ src/
 # Instalar dependências
 RUN pip install --no-cache-dir .
 
+# Instalar pocketoptionapi SEM dependências (o setup.py fixa
+# websocket-client==0.56 que conflita com iqoptionapi >=1.5).
+# As deps reais (pandas, tzlocal, backoff) já vieram via pyproject.toml.
+RUN pip install --no-cache-dir --no-deps \
+    git+https://github.com/chema-creator/PocketOptionApi.git
+
 # Copiar resto do código
 COPY . .
 
