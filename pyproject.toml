@@ -18,7 +18,8 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "uuid6>=2023.0.0",
     "supabase>=2.0.0",
-    "iqoptionapi @ git+https://github.com/victalejo/iqoptionapi.git"
+    "iqoptionapi @ git+https://github.com/victalejo/iqoptionapi.git",
+    "pocketoptionapi @ git+https://github.com/chema-creator/PocketOptionApi.git"
 ]
 
 [project.optional-dependencies]

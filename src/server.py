@@ -63,6 +63,7 @@ from .adapters.iqoption import IQOptionAdapter
 from .adapters.polarium import PolariumAdapter
 from .adapters.bullex import BullexAdapter
 from .adapters.mt5 import MT5BridgeAdapter
+from .adapters.pocketoption import PocketOptionAdapter
 from .transport.websocket.candle_stream import CandleStreamSession
 from .infrastructure.database.connection_repository import connection_repository
 from .infrastructure.database.scheduled_order_repository import scheduled_order_repository
@@ -499,6 +500,8 @@ async def lifespan(app: FastAPI):
     broker_registry.register("bullex", BullexAdapter())
     # B3 via API local MetaTrader 5 (ponte HTTP/WS — somente dados)
     broker_registry.register("mt5", MT5BridgeAdapter())
+    # Pocket Option via WebSocket (chema-creator/PocketOptionApi)
+    broker_registry.register("pocketoption", PocketOptionAdapter())
     
     print("[BrokerGateway] Registered adapters:", broker_registry.list_brokers())
     
