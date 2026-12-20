@@ -42,7 +42,9 @@ RUN pip install --no-cache-dir --no-deps \
     git+https://github.com/chema-creator/PocketOptionApi.git
 
 # Instalar Chromium do Playwright (para login automático Pocket Option)
-RUN playwright install chromium --with-deps || playwright install chromium
+# --with-deps não funciona no buildx/QEMU; as deps do sistema já estão
+# instaladas via apt-get acima.
+RUN playwright install chromium
 
 # Copiar resto do código
 COPY . .
