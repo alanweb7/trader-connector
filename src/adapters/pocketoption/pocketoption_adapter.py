@@ -123,6 +123,10 @@ class PocketOptionAdapter(BrokerAdapter):
             # Criar instância da lib
             self._api = PocketOption(self._ssid)
 
+            # Monkey-patch: enviar auth no formato que o servidor espera
+            # (o servidor Pocket Option mudou: usa sessionToken, não session)
+            self._patch_auth_message(raw_ssid)
+
             # Conectar (método síncrono da lib)
             success, error = await asyncio.to_thread(self._api.connect)
 
@@ -576,6 +580,67 @@ class PocketOptionAdapter(BrokerAdapter):
             )
 
     # ─── Helpers privados ────────────────────────────────────────────────
+
+    def _patch_auth_message(self, raw_ssid: str) -> None:
+        """
+        Monkey-patch no método _build_auth_message da lib.
+
+        O servidor Pocket Option mudou o formato: agora espera
+        sessionToken (não session) e campos diferentes.
+        Esta função intercepta a mensagem de auth e envia no formato
+        exato que o browser usa.
+        """
+        try:
+            import json
+            import re
+
+            # Extrair dados do SSID original do browser
+            json_start = raw_ssid.find("[")
+            if json_start == -1:
+                return
+
+            json_str = raw_ssid[json_start:]
+            data = json.loads(json_str)
+
+            if not isinstance(data, list) or len(data) < 2 or data[0] != "auth":
+                return
+
+            original_auth = data[1]
+            if not isinstance(original_auth, dict):
+                return
+
+            # Montar payload no formato que o servidor espera
+            # (formato exato do browser)
+            session_token = original_auth.get("sessionToken") or original_auth.get("session", "")
+            uid = original_auth.get("uid", 0)
+            lang = original_auth.get("lang", "pt")
+            current_url = original_auth.get("currentUrl", "cabinet/quick-high-low/BRL")
+            is_chart = original_auth.get("isChart", 1)
+
+            # Converter uid para int se string
+            if isinstance(uid, str):
+                try:
+                    uid = int(uid)
+                except ValueError:
+                    pass
+
+            # Payload no formato do browser
+            auth_payload = {
+                "sessionToken": session_token,
+                "uid": uid,
+                "lang": lang,
+                "currentUrl": current_url,
+                "isChart": is_chart,
+            }
+
+            # Interceptar o método _build_auth_message do websocket client
+            ws_client = self._api.websocket_client
+            if ws_client:
+                ws_client._build_auth_message = lambda: f'42{json.dumps(["auth", auth_payload])}'
+                print(f"[PocketOption] Auth message patched: sessionToken={session_token[:20]}..., uid={uid}")
+
+        except Exception as e:
+            print(f"[PocketOption] Warning: Failed to patch auth message: {e}")
 
     def _normalize_ssid(self, raw_ssid: str, account_type: str) -> str:
         """
