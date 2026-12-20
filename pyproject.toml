@@ -24,7 +24,9 @@ dependencies = [
     # Estas são as dependências reais da lib:
     "pandas>=2.1.4",
     "tzlocal>=5.2",
-    "backoff>=2.2.1"
+    "backoff>=2.2.1",
+    # Playwright para login automático na Pocket Option (captura SSID)
+    "playwright>=1.40.0"
 ]
 
 [project.optional-dependencies]

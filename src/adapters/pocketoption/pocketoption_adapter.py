@@ -29,7 +29,7 @@ import json
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from ...core.interfaces.broker_adapter import BrokerAdapter
@@ -50,6 +50,9 @@ from ...core.models import (
     OrderStatus,
 )
 from ...core.errors import BrokerError, ErrorCodes
+
+import logging
+logger = logging.getLogger(__name__)
 
 
 # Mapeamento de timeframe em minutos para segundos (formato da lib)
@@ -86,21 +89,38 @@ class PocketOptionAdapter(BrokerAdapter):
 
     async def connect(self, config: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Conecta ao Pocket Option via SSID.
+        Conecta ao Pocket Option via SSID ou e-mail/senha.
 
         Args:
             config: {
-                "ssid": str,           # String de auth capturada do navegador
+                "ssid": str,           # String de auth capturada do navegador (opcional)
+                "email": str,          # E-mail da conta (opcional — usa Playwright)
+                "password": str,       # Senha da conta (opcional — usa Playwright)
                 "account_type": str    # "demo" ou "real"
             }
         """
         try:
             raw_ssid = config.get("ssid")
+            email = config.get("email")
+            password = config.get("password")
             account_type = config.get("account_type", "demo")
+
+            # Se não tem SSID mas tem e-mail/senha, usar Playwright para capturar
+            if not raw_ssid and email and password:
+                logger.info("[PocketOption] No SSID provided, attempting Playwright login...")
+                raw_ssid, login_error = await self._login_via_playwright(
+                    email, password, account_type
+                )
+                if login_error:
+                    raise BrokerError(
+                        f"Playwright login failed: {login_error}",
+                        code=ErrorCodes.INVALID_CREDENTIALS,
+                        broker=self.BROKER_NAME,
+                    )
 
             if not raw_ssid:
                 raise BrokerError(
-                    "SSID is required for Pocket Option connection",
+                    "SSID or email+password is required for Pocket Option connection",
                     code=ErrorCodes.INVALID_CREDENTIALS,
                     broker=self.BROKER_NAME,
                 )
@@ -580,6 +600,28 @@ class PocketOptionAdapter(BrokerAdapter):
             )
 
     # ─── Helpers privados ────────────────────────────────────────────────
+
+    async def _login_via_playwright(
+        self, email: str, password: str, account_type: str
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Faz login na Pocket Option via Playwright e captura o SSID.
+
+        Returns:
+            (ssid, error) — ssid é a string de auth ou None se falhou
+        """
+        try:
+            from .po_login import login_and_capture_ssid
+        except ImportError as e:
+            return None, f"Playwright login module not available: {e}"
+
+        is_demo = account_type in ("demo", "practice")
+        ssid, error = await login_and_capture_ssid(
+            email=email,
+            password=password,
+            is_demo=is_demo,
+        )
+        return ssid, error
 
     def _patch_auth_message(self, raw_ssid: str) -> None:
         """
