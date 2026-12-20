@@ -15,10 +15,18 @@ Conexão por SSID (session string capturada do navegador):
       "account_type": "demo"
     }
 
+Formatos aceitos para o SSID:
+    1. Formato antigo (session/isDemo/uid):
+       42["auth",{"session":"...","isDemo":1,"uid":123,...}]
+    2. Formato novo (sessionToken/uid string):
+       42["auth",{"sessionToken":"...","uid":"123",...}]
+
 Referências:
     - https://github.com/chema-creator/PocketOptionApi
 """
 import asyncio
+import json
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
@@ -87,15 +95,18 @@ class PocketOptionAdapter(BrokerAdapter):
             }
         """
         try:
-            self._ssid = config.get("ssid")
+            raw_ssid = config.get("ssid")
             account_type = config.get("account_type", "demo")
 
-            if not self._ssid:
+            if not raw_ssid:
                 raise BrokerError(
                     "SSID is required for Pocket Option connection",
                     code=ErrorCodes.INVALID_CREDENTIALS,
                     broker=self.BROKER_NAME,
                 )
+
+            # Normalizar SSID para formato que a lib espera
+            self._ssid = self._normalize_ssid(raw_ssid, account_type)
 
             # Import da lib (lazy — evita erro se não instalada)
             try:
@@ -565,6 +576,80 @@ class PocketOptionAdapter(BrokerAdapter):
             )
 
     # ─── Helpers privados ────────────────────────────────────────────────
+
+    def _normalize_ssid(self, raw_ssid: str, account_type: str) -> str:
+        """
+        Normaliza o SSID capturado do navegador para o formato que a lib espera.
+
+        A lib `pocketoptionapi` espera:
+            42["auth",{"session":"...","isDemo":1,"uid":123,"platform":2,...}]
+
+        O navegador Pocket Option envia:
+            42["auth",{"sessionToken":"...","uid":"123","lang":"pt",...}]
+
+        Esta função converte o formato do navegador para o formato da lib.
+        """
+        try:
+            # Tentar extrair JSON da string
+            # Formato: 42["auth",{...}]
+            json_start = raw_ssid.find("[")
+            if json_start == -1:
+                # Não é formato 42[...], retornar como está
+                return raw_ssid
+
+            json_str = raw_ssid[json_start:]
+            data = json.loads(json_str)
+
+            if not isinstance(data, list) or len(data) < 2 or data[0] != "auth":
+                return raw_ssid
+
+            auth_data = data[1]
+            if not isinstance(auth_data, dict):
+                return raw_ssid
+
+            # Verificar se já tem formato correto (session + isDemo)
+            if "session" in auth_data and "isDemo" in auth_data:
+                return raw_ssid
+
+            # Converter formato novo (sessionToken) para formato antigo (session)
+            session = auth_data.get("sessionToken") or auth_data.get("session", "")
+            uid = auth_data.get("uid", 0)
+
+            # Converter uid de string para int se necessário
+            if isinstance(uid, str):
+                try:
+                    uid = int(uid)
+                except ValueError:
+                    uid = 0
+
+            # Determinar isDemo baseado no account_type ou padrão
+            is_demo = 1 if account_type in ("demo", "practice") else 0
+
+            # Se não tem isDemo no SSID, usar account_type
+            if "isDemo" not in auth_data:
+                is_demo = 1 if account_type in ("demo", "practice") else 0
+            else:
+                is_demo = int(auth_data["isDemo"])
+
+            # Construir payload no formato que a lib espera
+            normalized_auth = {
+                "session": session,
+                "isDemo": is_demo,
+                "uid": uid,
+                "platform": 2,
+                "isFastHistory": True,
+                "isOptimized": True,
+            }
+
+            # Reconstruir string no formato 42["auth",{...}]
+            normalized = f'42{json.dumps(["auth", normalized_auth])}'
+
+            return normalized
+
+        except (json.JSONDecodeError, ValueError, TypeError) as e:
+            # Se falhar na conversão, retornar original
+            print(f"[PocketOption] Warning: Failed to normalize SSID: {e}")
+            return raw_ssid
 
     async def _load_assets(self) -> None:
         """Carrega catálogo de ativos da lib"""
