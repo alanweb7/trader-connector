@@ -676,7 +676,8 @@ class PocketOptionAdapter(BrokerAdapter):
             }
 
             # Interceptar o método _build_auth_message do websocket client
-            ws_client = self._api.websocket_client
+            # Estrutura: PocketOption.api.websocket_client._build_auth_message
+            ws_client = self._api.api.websocket_client
             if ws_client:
                 ws_client._build_auth_message = lambda: f'42{json.dumps(["auth", auth_payload])}'
                 print(f"[PocketOption] Auth message patched: sessionToken={session_token[:20]}..., uid={uid}")
