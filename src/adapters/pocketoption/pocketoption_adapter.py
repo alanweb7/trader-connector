@@ -657,7 +657,8 @@ class PocketOptionAdapter(BrokerAdapter):
             ws_client = self._api.api.websocket_client
             if ws_client:
                 def patched_build():
-                    msg = f'42{json.dumps(["auth", auth_payload])}'
+                    # separators=(',', ':') remove espaços — formato idêntico ao browser
+                    msg = f'42{json.dumps(["auth", auth_payload], separators=(",", ":"))}'
                     print(f"[PocketOption] AUTH SEND ({len(msg)} bytes): {msg[:300]}")
                     return msg
                 ws_client._build_auth_message = patched_build
