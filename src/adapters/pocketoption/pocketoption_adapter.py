@@ -627,14 +627,11 @@ class PocketOptionAdapter(BrokerAdapter):
         """
         Monkey-patch no método _build_auth_message da lib.
 
-        O servidor Pocket Option mudou o formato: agora espera
-        sessionToken (não session) e campos diferentes.
-        Esta função intercepta a mensagem de auth e envia no formato
-        exato que o browser usa.
+        Reenvia a mensagem de auth EXATAMENTE como o browser envia,
+        sem alterar nenhum campo (uid continua string, etc).
         """
         try:
             import json
-            import re
 
             # Extrair dados do SSID original do browser
             json_start = raw_ssid.find("[")
@@ -651,36 +648,20 @@ class PocketOptionAdapter(BrokerAdapter):
             if not isinstance(original_auth, dict):
                 return
 
-            # Montar payload no formato que o servidor espera
-            # (formato exato do browser)
-            session_token = original_auth.get("sessionToken") or original_auth.get("session", "")
-            uid = original_auth.get("uid", 0)
-            lang = original_auth.get("lang", "pt")
-            current_url = original_auth.get("currentUrl", "cabinet/quick-high-low/BRL")
-            is_chart = original_auth.get("isChart", 1)
-
-            # Converter uid para int se string
-            if isinstance(uid, str):
-                try:
-                    uid = int(uid)
-                except ValueError:
-                    pass
-
-            # Payload no formato do browser
-            auth_payload = {
-                "sessionToken": session_token,
-                "uid": uid,
-                "lang": lang,
-                "currentUrl": current_url,
-                "isChart": is_chart,
-            }
+            # Reenviar o payload EXATAMENTE como o browser enviou
+            # (não alterar uid para int, não adicionar campos)
+            auth_payload = dict(original_auth)
 
             # Interceptar o método _build_auth_message do websocket client
             # Estrutura: PocketOption.api.websocket_client._build_auth_message
             ws_client = self._api.api.websocket_client
             if ws_client:
-                ws_client._build_auth_message = lambda: f'42{json.dumps(["auth", auth_payload])}'
-                print(f"[PocketOption] Auth message patched: sessionToken={session_token[:20]}..., uid={uid}")
+                def patched_build():
+                    msg = f'42{json.dumps(["auth", auth_payload])}'
+                    print(f"[PocketOption] AUTH SEND ({len(msg)} bytes): {msg[:300]}")
+                    return msg
+                ws_client._build_auth_message = patched_build
+                print(f"[PocketOption] Auth message patched (exact browser format): keys={list(auth_payload.keys())}")
 
         except Exception as e:
             print(f"[PocketOption] Warning: Failed to patch auth message: {e}")
