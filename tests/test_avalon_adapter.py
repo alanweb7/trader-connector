@@ -5,16 +5,18 @@ O adapter usa REST httpx (login) + WebSocket websockets nativos — os
 testes mockam _send_message/_request e o httpx.Client.
 """
 import asyncio
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import time
 
 from src.adapters.avalon import AvalonAdapter
-from src.adapters.avalon.avalon_adapter import _get_expiration
+from src.adapters.avalon.avalon_adapter import _avalon_asset_status, _get_expiration
 from src.core.errors import BrokerError, ErrorCodes
 from src.core.models import (
     AccountType,
+    AssetStatus,
     AssetType,
     ConnectionStatus,
     OrderDirection,
@@ -141,13 +143,16 @@ class TestAvalonAdapter:
 
     @pytest.mark.asyncio
     async def test_get_assets(self):
-        """Testa catálogo de ativos (get-actives-list v5.0)"""
+        """Testa catálogo de ativos (get-actives-list v5.0) + status real"""
         adapter = _connected_adapter()
         adapter._send_message = AsyncMock(
             return_value={
                 "actives": [
-                    {"id": 1, "name": "EURUSD"},
-                    {"id": 76, "name": "GBPUSD", "is_suspended": True},
+                    # payload real: sem is_suspended; status vem da agenda
+                    {"id": 1, "name": "EURUSD", "is_paused": False,
+                     "expiration_days": [1, 1, 1, 1, 1, 1, 1],
+                     "time_from": "00:00:00", "time_to": "00:00:00"},
+                    {"id": 76, "name": "GBPUSD", "is_paused": True},
                     {"id": "bad", "name": "BROKEN"},
                 ]
             }
@@ -555,3 +560,89 @@ class TestAvalonAdapter:
         await adapter._recv_loop()
 
         assert adapter._handshake_fut.result() is True
+
+
+class TestAvalonAssetStatus:
+    """Regras de status do catálogo Avalon (_avalon_asset_status).
+
+    Payload real (get-actives-list v5.0): is_paused, expiration_days
+    [seg..dom], time_from/time_to em UTC. Datas fixas em UTC —
+    2026-12-29 é terça-feira (weekday=1).
+    """
+
+    TUE_DAY = datetime(2026, 12, 29, 15, 0, tzinfo=timezone.utc)
+    TUE_NIGHT = datetime(2026, 12, 29, 23, 30, tzinfo=timezone.utc)
+    SAT_DAY = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
+    SUN_MORNING = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    SUN_NIGHT = datetime(2026, 12, 27, 23, 0, tzinfo=timezone.utc)
+    FRI_NIGHT = datetime(2026, 12, 25, 23, 0, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _raw(**kwargs):
+        base = {"is_paused": False, "expiration_days": [1] * 7,
+                "time_from": "00:00:00", "time_to": "00:00:00"}
+        base.update(kwargs)
+        return base
+
+    def test_paused_sempre_fechado(self):
+        raw = self._raw(is_paused=True)
+        assert _avalon_asset_status(raw, self.TUE_DAY) == AssetStatus.CLOSED
+
+    def test_dia_da_semana(self):
+        # seg-sex (como MSFT): sábado fechado, terça aberto
+        raw = self._raw(expiration_days=[1, 1, 1, 1, 1, 0, 0])
+        assert _avalon_asset_status(raw, self.SAT_DAY) == AssetStatus.CLOSED
+        assert _avalon_asset_status(raw, self.TUE_DAY) == AssetStatus.OPEN
+        # days all-zero = sem restrição de dia (não fecha nada)
+        raw_zero = self._raw(expiration_days=[0] * 7)
+        assert _avalon_asset_status(raw_zero, self.SAT_DAY) == AssetStatus.OPEN
+
+    def test_janela_horaria_utc(self):
+        # MSFT de verdade: seg-sex, 14:40–21:00 UTC
+        raw = self._raw(expiration_days=[1, 1, 1, 1, 1, 0, 0],
+                        time_from="14:40:00", time_to="21:00:00")
+        assert _avalon_asset_status(raw, self.TUE_NIGHT) == AssetStatus.CLOSED
+        assert _avalon_asset_status(raw, self.TUE_DAY) == AssetStatus.OPEN
+
+    def test_janela_duracao_zero_fechada(self):
+        # AUS200/FRANCE40: 12:20:00-12:20:00 (janela sem duração)
+        raw = self._raw(expiration_days=[0] * 7,
+                        time_from="12:20:00", time_to="12:20:00")
+        assert _avalon_asset_status(raw, self.TUE_DAY) == AssetStatus.CLOSED
+
+    def test_otc_days_all_zero_fechado_no_fim_de_semana_nao(self):
+        # EURUSD-OTC: days all-zero + 00:00-00:00 cotam 24/7
+        raw = self._raw(expiration_days=[0] * 7, is_otc=True, type="Forex")
+        assert _avalon_asset_status(raw, self.SUN_MORNING) == AssetStatus.OPEN
+        assert _avalon_asset_status(raw, self.TUE_NIGHT) == AssetStatus.OPEN
+
+    def test_crypto_24_7(self):
+        raw = self._raw(expiration_days=[0] * 7, type="Crypto")
+        assert _avalon_asset_status(raw, self.SAT_DAY) == AssetStatus.OPEN
+
+    def test_forex_24_5_sem_agenda_no_payload(self):
+        raw = self._raw(expiration_days=[0] * 7, type="Forex")
+        assert _avalon_asset_status(raw, self.SAT_DAY) == AssetStatus.CLOSED
+        assert _avalon_asset_status(raw, self.SUN_MORNING) == AssetStatus.CLOSED
+        assert _avalon_asset_status(raw, self.SUN_NIGHT) == AssetStatus.OPEN
+        assert _avalon_asset_status(raw, self.FRI_NIGHT) == AssetStatus.CLOSED
+        assert _avalon_asset_status(raw, self.TUE_NIGHT) == AssetStatus.OPEN
+
+    def test_acao_eua_pregao_regular(self):
+        # GOLD/EEM: days all-zero + 00:00-00:00 -> segue NYSE/Nasdaq
+        raw = self._raw(expiration_days=[0] * 7, type="Stock",
+                        exchange="exchange_NYSE")
+        # dezembro (horário padrão): pregão 14:30–21:00 UTC
+        assert _avalon_asset_status(raw, self.TUE_DAY) == AssetStatus.OPEN
+        assert _avalon_asset_status(raw, self.TUE_NIGHT) == AssetStatus.CLOSED
+        assert _avalon_asset_status(raw, self.SAT_DAY) == AssetStatus.CLOSED
+        # julho (horário de verão): pregão 13:30–20:00 UTC
+        july = datetime(2026, 7, 14, 15, 0, tzinfo=timezone.utc)
+        assert _avalon_asset_status(raw, july) == AssetStatus.OPEN
+        july_late = datetime(2026, 7, 14, 20, 30, tzinfo=timezone.utc)
+        assert _avalon_asset_status(raw, july_late) == AssetStatus.CLOSED
+
+    def test_payload_sem_agenda_abre(self):
+        # payloads antigos/minimalistas (sem days/janela) continuam abertos
+        assert _avalon_asset_status({"id": 1, "name": "EURUSD"},
+                                    self.TUE_NIGHT) == AssetStatus.OPEN

@@ -44,7 +44,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
@@ -145,6 +145,110 @@ def _get_expiration(timestamp: float, duration: int) -> tuple:
     close = [abs(x - 60 * duration) for x in remaining]
     idx = close.index(min(close))
     return int(exp[idx]), int(idx)
+
+
+# --------------------------------------------------------------------------- #
+# Status de ativo — agenda real do catálogo Avalon
+# ---------------------------------------------------------------------------
+# Payload real do get-actives-list v5.0 (validado contra velas reais em
+# 29/12/2026 com conta autenticada):
+#   - is_paused: pausa manual do broker (1037 de 2709 ativos)
+#   - expiration_days: [seg..dom] com 1 = negocia nesse dia (igual a weekday())
+#   - time_from/time_to: janela diária em UTC, formato "HH:MM:SS"
+#   - time_from == time_to == "00:00:00" = sem janela (24h) — OTC cotam 24/7
+#     com days all-zero + esse padrão
+#   - time_from == time_to != "00:00:00" = janela de duração zero (ex.:
+#     AUS200 12:20:00-12:20:00 — sem cotação há meses, tratado como fechado)
+#   - days all-zero = sem restrição de dia; nesses casos (e sem janela) o
+#     payload NÃO traz a agenda do mercado subjacente (ex.: GOLD/EEM days
+#     all-zero cotam só no pregão NYSE), então infere-se por tipo/bolsa.
+# NOTA: não existe is_suspended no payload real (o WASM usa filter_suspended
+# para filtrar os pausados na UI).
+
+
+def _nth_sunday(year: int, month: int, nth: int) -> datetime:
+    """n-ésimo domingo do mês (base do horário de verão dos EUA)."""
+    d = datetime(year, month, 1)
+    d += timedelta(days=(6 - d.weekday()) % 7 + 7 * (nth - 1))
+    return d
+
+
+def _us_equity_open(now: datetime) -> bool:
+    """Pregão regular NYSE/Nasdaq (09:30–16:00 ET) convertido para UTC.
+
+    Horário de verão dos EUA: 2º domingo de março 02:00 EST (07:00 UTC)
+    até 1º domingo de novembro 02:00 EDT (06:00 UTC).
+    """
+    if now.weekday() >= 5:
+        return False
+    year = now.year
+    dst_start = _nth_sunday(year, 3, 2).replace(hour=7, tzinfo=timezone.utc)
+    dst_end = _nth_sunday(year, 11, 1).replace(hour=6, tzinfo=timezone.utc)
+    in_dst = dst_start <= now < dst_end
+    open_min = (13 * 60 + 30) if in_dst else (14 * 60 + 30)
+    close_min = (20 * 60) if in_dst else (21 * 60)
+    return open_min <= now.hour * 60 + now.minute < close_min
+
+
+def _forex_open(now: datetime) -> bool:
+    """Forex 24/5: domingo 22:00 UTC até sexta 22:00 UTC."""
+    wd = now.weekday()
+    if wd == 5:                      # sábado: fechado o dia todo
+        return False
+    if wd == 6:                      # domingo: abre às 22:00 UTC
+        return now.hour >= 22
+    if wd == 4:                      # fecha sexta às 22:00 UTC
+        return now.hour < 22
+    return True
+
+
+def _underlying_market_open(raw: Dict[str, Any], now: datetime) -> bool:
+    """Melhor esforço quando o payload não traz agenda (days all-zero + 24h)."""
+    if raw.get("is_otc"):
+        return True                  # OTC negocia inclusive no fim de semana
+    itype = str(raw.get("type") or "").lower()
+    if itype == "crypto":
+        return True                  # cripto 24/7
+    if "forex" in itype:
+        return _forex_open(now)
+    if itype in ("stock", "etf", "index"):
+        exch = str(raw.get("exchange") or "").lower()
+        if "nasdaq" in exch or "nyse" in exch:
+            return _us_equity_open(now)
+    return True                      # sem dados de agenda -> aberto
+
+
+def _avalon_asset_status(raw: Dict[str, Any], now: datetime) -> AssetStatus:
+    """Status real do ativo a partir do catálogo Avalon (ver payload acima).
+
+    Regras em ordem:
+      1. is_paused -> fechado
+      2. expiration_days com algum 1 -> dia atual precisa ser 1
+      3. janela time_from/time_to (UTC) precisa conter o agora
+      4. sem agenda no payload -> inferir o mercado subjacente
+    """
+    if raw.get("is_paused"):
+        return AssetStatus.CLOSED
+
+    days = raw.get("expiration_days")
+    day_rule = isinstance(days, list) and len(days) == 7 and any(days)
+    if day_rule and not days[now.weekday()]:
+        return AssetStatus.CLOSED
+
+    tf = str(raw.get("time_from") or "")
+    tt = str(raw.get("time_to") or "")
+    window = False
+    if tf and tt and tf != tt:
+        window = True
+        cur = now.strftime("%H:%M:%S")
+        if not (tf <= cur < tt):
+            return AssetStatus.CLOSED
+    elif tf and tf == tt and tf != "00:00:00":
+        return AssetStatus.CLOSED      # janela de duração zero
+
+    if not day_rule and not window and not _underlying_market_open(raw, now):
+        return AssetStatus.CLOSED
+    return AssetStatus.OPEN
 
 
 class AvalonAdapter(BrokerAdapter):
@@ -777,6 +881,7 @@ class AvalonAdapter(BrokerAdapter):
 
             self._cached_assets.clear()
             self._assets_by_symbol.clear()
+            now = datetime.now(timezone.utc)
             assets: List[Asset] = []
             for raw in actives:
                 if not isinstance(raw, dict):
@@ -790,17 +895,12 @@ class AvalonAdapter(BrokerAdapter):
                     continue
                 self._cached_assets[active_id] = raw
                 self._assets_by_symbol[symbol.upper()] = active_id
-                suspended = bool(
-                    raw.get("is_suspended") or raw.get("suspended") or False
-                )
                 assets.append(
                     Asset(
                         symbol=symbol.upper(),
                         name=symbol,
                         type=self._map_asset_type(raw),
-                        status=AssetStatus.CLOSED
-                        if suspended
-                        else AssetStatus.OPEN,
+                        status=_avalon_asset_status(raw, now),
                         active_id=active_id,
                         payout=float(raw.get("profit") or 0),
                         min_amount=float(raw.get("min_amount") or 0),
