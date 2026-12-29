@@ -64,6 +64,7 @@ from .adapters.polarium import PolariumAdapter
 from .adapters.bullex import BullexAdapter
 from .adapters.mt5 import MT5BridgeAdapter
 from .adapters.pocketoption import PocketOptionAdapter
+from .adapters.avalon import AvalonAdapter
 from .transport.websocket.candle_stream import CandleStreamSession
 from .infrastructure.database.connection_repository import connection_repository
 from .infrastructure.database.scheduled_order_repository import scheduled_order_repository
@@ -502,6 +503,8 @@ async def lifespan(app: FastAPI):
     broker_registry.register("mt5", MT5BridgeAdapter())
     # Pocket Option via WebSocket (chema-creator/PocketOptionApi)
     broker_registry.register("pocketoption", PocketOptionAdapter())
+    # Avalon Broker (white-label Quadcode — REST login + WS nativo)
+    broker_registry.register("avalon", AvalonAdapter())
     
     print("[BrokerGateway] Registered adapters:", broker_registry.list_brokers())
     
