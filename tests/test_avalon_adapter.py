@@ -532,3 +532,26 @@ class TestAvalonAdapter:
         await adapter._recv_loop()
 
         assert received == [{"id": 1}]
+
+    @pytest.mark.asyncio
+    async def test_recv_loop_authenticated_bool_true(self):
+        """authenticated com msg:true (bool) resolve o handshake sem erro"""
+        adapter = AvalonAdapter()
+        adapter._handshake_fut = asyncio.get_running_loop().create_future()
+
+        class FakeWs:
+            def __init__(self, messages):
+                self._messages = messages
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                if not self._messages:
+                    raise StopAsyncIteration
+                return self._messages.pop(0)
+
+        adapter._ws = FakeWs([b'{"name":"authenticated","msg":true}'])
+        await adapter._recv_loop()
+
+        assert adapter._handshake_fut.result() is True

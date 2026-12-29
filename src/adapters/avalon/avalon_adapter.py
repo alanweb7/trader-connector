@@ -416,9 +416,16 @@ class AvalonAdapter(BrokerAdapter):
                 broker=self.BROKER_NAME,
             )
 
-        csid = msg.get("client_session_id")
-        if isinstance(csid, str) and csid:
-            self._client_session_id = csid
+        # Alguns white-labels respondem authenticated com msg:true (bool)
+        # em vez do objeto {client_session_id}.
+        if isinstance(msg, dict):
+            csid = msg.get("client_session_id")
+            if isinstance(csid, str) and csid:
+                self._client_session_id = csid
+        elif msg is True:
+            logger.info(
+                "[Avalon] WebSocket authenticated (sem client_session_id no payload)"
+            )
         logger.info(
             "[Avalon] WebSocket authenticated (session=%s)",
             self._client_session_id or "-",
